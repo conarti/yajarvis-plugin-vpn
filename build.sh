@@ -51,13 +51,31 @@ for arch in ${PLUGIN_ARCHES:-arm64 armv7}; do
     export JARVIS_CMAKE_CC="$tools/cc" JARVIS_CMAKE_AR="$tools/ar"
     cargo build --locked --release --target "$target" -p plugin
     python3 - "$arch" "target/$target/release/plugin" "$out/jarvis-plugin-$arch.zip" <<'EOF'
-import json, sys, zipfile
+import json, os, sys, zipfile
 arch, binary, path = sys.argv[1:]
 manifest = json.load(open("plugin.json", encoding="utf-8"))
 manifest["arch"] = arch
-with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as package:
+xray_assets = []
+if arch == "arm64":
+    candidates = [os.environ.get("XRAY_ARM64_DIR", ""), "vendor/xray-arm64", "/tmp/xray-26.11.9/unpacked"]
+    for d in candidates:
+        if d and all(os.path.isfile(os.path.join(d, f)) for f in ("xray", "geoip.dat", "geosite.dat")):
+            xray_assets = [(os.path.join(d, f), f) for f in ("xray", "geoip.dat", "geosite.dat")]
+            break
+with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as package:
     package.writestr("plugin.json", json.dumps(manifest, ensure_ascii=False))
     package.write(binary, manifest["main"])
+    for src, arcname in xray_assets:
+        package.write(src, arcname)
+zip_size = os.path.getsize(path)
+with zipfile.ZipFile(path, "r") as package:
+    unpacked_size = sum(info.file_size for info in package.infolist())
+    names = package.namelist()
+print(f"Packaged {path}: {zip_size / (1024 * 1024):.2f} MiB zip, {unpacked_size / (1024 * 1024):.2f} MiB unpacked ({', '.join(names)})")
+if zip_size > 24 * 1024 * 1024:
+    sys.exit(f"ERROR: {path} exceeds 24 MiB zip limit ({zip_size} bytes)")
+if unpacked_size > 48 * 1024 * 1024:
+    sys.exit(f"ERROR: {path} exceeds 48 MiB unpacked limit ({unpacked_size} bytes)")
 EOF
 done
 (cd "$out" && sha256sum jarvis-plugin-*.zip > SHA256SUMS)

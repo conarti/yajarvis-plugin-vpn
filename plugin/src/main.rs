@@ -1,5 +1,6 @@
 //! Официальный плагин YaJarvis «VPN»: процесс, который говорит с ядром по JSON-RPC через stdio.
 mod wireguard;
+mod xray;
 use jarvis_plugin_sdk::process::rpc::{PROTOCOL, Peer, Result};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -11,7 +12,21 @@ type Callback = Arc<
         + Sync,
 >;
 
-struct Plugin(jarvis_vpn::Vpn, tokio::sync::Mutex<Option<wireguard::Tunnel>>);
+enum SubTunnel {
+    WireGuard(wireguard::Tunnel),
+    Xray(xray::Tunnel),
+}
+
+impl SubTunnel {
+    async fn stop(self) {
+        match self {
+            Self::WireGuard(wg) => drop(wg),
+            Self::Xray(x) => x.stop().await,
+        }
+    }
+}
+
+struct Plugin(jarvis_vpn::Vpn, tokio::sync::Mutex<Option<SubTunnel>>);
 
 impl Plugin {
     fn start(id: &str, peer: Peer, params: &Value) -> std::result::Result<Self, String> {
@@ -35,28 +50,53 @@ impl Plugin {
         #[allow(unreachable_patterns)]
         match method {
             "vpn" => {
-                let mut wg = self.1.lock().await;
+                let mut sub = self.1.lock().await;
                 if let Some(raw) = wireguard::profile(&params) {
-                    if let Some(current) = wg.as_ref().filter(|w| w.matches(raw)) {
-                        return Ok(current.snapshot());
+                    if let Some(SubTunnel::WireGuard(current)) = sub.as_ref() {
+                        if current.matches(raw) {
+                            return Ok(current.snapshot());
+                        }
                     }
                     let next = wireguard::Tunnel::open(raw).await?;
-                    plugin.stop().await;
+                    let _ = plugin.request(json!({ "link": "" })).await;
+                    if let Some(old) = sub.take() {
+                        old.stop().await;
+                    }
                     let reply = next.snapshot();
-                    *wg = Some(next);
+                    *sub = Some(SubTunnel::WireGuard(next));
+                    Ok(reply)
+                } else if let Some(raw) = xray::profile(&params) {
+                    if let Some(SubTunnel::Xray(current)) = sub.as_mut() {
+                        if current.matches(raw) {
+                            return Ok(current.snapshot());
+                        }
+                    }
+                    let mut next = xray::Tunnel::open(raw).await?;
+                    let _ = plugin.request(json!({ "link": "" })).await;
+                    if let Some(old) = sub.take() {
+                        old.stop().await;
+                    }
+                    let reply = next.snapshot();
+                    *sub = Some(SubTunnel::Xray(next));
                     Ok(reply)
                 } else {
                     let reply = plugin.request(params).await?;
-                    *wg = None;
+                    if let Some(old) = sub.take() {
+                        old.stop().await;
+                    }
                     Ok(reply)
                 }
             }
             "vpn.validate" if wireguard::profile(&params).is_some() => {
                 wireguard::validate(wireguard::profile(&params).unwrap())
             }
+            "vpn.validate" if xray::profile(&params).is_some() => {
+                xray::validate(xray::profile(&params).unwrap()).await
+            }
             "vpn.probe" if wireguard::profile(&params).is_some() => {
                 Err("Проверяйте WireGuard кнопкой «Проверить связь» после подключения.".into())
             }
+            "vpn.probe" if xray::profile(&params).is_some() => xray::probe(params).await,
             "vpn.validate" => jarvis_vpn::Vpn::validate(params),
             "vpn.probe" => jarvis_vpn::Vpn::probe(params).await,
             _ => Err(format!("Плагин не поддерживает метод {method}")),
@@ -64,7 +104,9 @@ impl Plugin {
     }
 
     async fn stop(&self) {
-        self.1.lock().await.take();
+        if let Some(old) = self.1.lock().await.take() {
+            old.stop().await;
+        }
         self.0.stop().await;
     }
 }
