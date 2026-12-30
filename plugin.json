@@ -2,7 +2,7 @@
   "id": "vpn",
   "name": "VPN",
   "version": "0.5.0",
-  "description": "Подключение через Xray (VLESS, Hysteria2 с маршрутизацией РФ напрямую), WireGuard, SOCKS5, HTTP или HTTPS.",
+  "description": "Подключение через Xray (VLESS, Hysteria2 с маршрутизацией РФ напрямую), WireGuard, AmneziaWG, SOCKS5, HTTP или HTTPS.",
   "kind": "rust",
   "main": "plugin",
   "api": 1,
